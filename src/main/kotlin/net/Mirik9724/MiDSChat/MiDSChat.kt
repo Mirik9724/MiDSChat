@@ -23,12 +23,14 @@ import java.net.HttpURLConnection
 import java.net.URI
 import java.net.URL
 import java.net.http.HttpClient
+import java.net.http.HttpRequest
+import java.net.http.HttpResponse
 import java.net.http.WebSocket
 import java.nio.charset.StandardCharsets
 import java.util.concurrent.CompletionStage
 
 lateinit var data: Map<String, String>
-private val messageBuffer = StringBuilder()
+private val roleCache = mutableMapOf<String, String>()
 const val conf = "config.yml"
 
 class MiDSChat : JavaPlugin(), Listener {
@@ -66,6 +68,10 @@ class MiDSChat : JavaPlugin(), Listener {
 
         connectToDiscord()
 
+        Bukkit.getScheduler().runTaskLaterAsynchronously(this, Runnable {
+            fetchRoleNames()
+        }, 100L)
+
         sendWebhookPayload("""{"content":"🟢 Сервер запущен"}""")
 
         logger.info("Plugin ON")
@@ -80,6 +86,44 @@ class MiDSChat : JavaPlugin(), Listener {
         webSocket?.sendClose(1000, "Plugin disabled")
 
         logger.info("Plugin OFF")
+    }
+
+    private fun fetchRoleNames() {
+        val botToken = data["botToken"] ?: return
+        val channelId = data["channelId"] ?: return
+
+        try {
+            // Сначала узнаем ID сервера по ID канала
+            val client = HttpClient.newHttpClient()
+            val channelReq = HttpRequest.newBuilder()
+                .uri(URI.create("https://discord.com/api/v10/channels/$channelId"))
+                .header("Authorization", "Bot $botToken")
+                .GET()
+                .build()
+
+            val channelResp = client.send(channelReq, HttpResponse.BodyHandlers.ofString())
+            val guildId = JsonParser.parseString(channelResp.body()).asJsonObject.get("guild_id").asString
+
+            // Теперь получаем все роли этого сервера
+            val rolesReq = HttpRequest.newBuilder()
+                .uri(URI.create("https://discord.com/api/v10/guilds/$guildId/roles"))
+                .header("Authorization", "Bot $botToken")
+                .GET()
+                .build()
+
+            val rolesResp = client.send(rolesReq, HttpResponse.BodyHandlers.ofString())
+            val rolesArray = JsonParser.parseString(rolesResp.body()).asJsonArray
+
+            roleCache.clear()
+            rolesArray.forEach {
+                val role = it.asJsonObject
+                roleCache[role.get("id").asString] = role.get("name").asString
+            }
+            logger.info("Кэшировано ролей: ${roleCache.size}")
+
+        } catch (e: Exception) {
+            logger.warning("Не удалось загрузить названия ролей: ${e.message}")
+        }
     }
 
     // ======================================================
@@ -377,7 +421,7 @@ class MiDSChat : JavaPlugin(), Listener {
                       "op":2,
                       "d":{
                         "token":"$botToken",
-                        "intents":515,
+                        "intents":33281,
                         "properties":{
                           "${'$'}os":"linux",
                           "${'$'}browser":"MiDSChat",
@@ -402,117 +446,43 @@ class MiDSChat : JavaPlugin(), Listener {
                         data: CharSequence,
                         last: Boolean
                     ): CompletionStage<*>? {
+                        messageBuffer.append(data)
+
+                        if (!last) {
+                            webSocket.request(1)
+                            return null
+                        }
+
+                        val payload = messageBuffer.toString()
+                        messageBuffer.setLength(0) // Очищаем для следующего раза
 
                         try {
+                            val json = JsonParser.parseString(payload).asJsonObject
 
-                            // =========================
-                            // PACKET BUFFER
-                            // =========================
+                            // Логируем для отладки (потом можно убрать)
+                            // logger.info("Payload: $payload")
 
-                            messageBuffer.append(data)
-
-                            if (!last) {
-                                webSocket.request(1)
-                                return null
+                            // Обновляем sequence
+                            if (json.has("s") && !json.get("s").isJsonNull) {
+                                discordSequence = json.get("s").asInt
                             }
 
-                            val payload =
-                                messageBuffer.toString()
+                            val op = json.get("op").asInt
 
-                            messageBuffer.setLength(0)
-
-                            logger.info(
-                                "DISCORD RAW: $payload"
-                            )
-
-                            // =========================
-                            // JSON
-                            // =========================
-
-                            val json =
-                                JsonParser.parseString(payload)
-                                    .asJsonObject
-
-                            // =========================
-                            // SEQUENCE
-                            // =========================
-
-                            if (
-                                json.has("s") &&
-                                !json.get("s").isJsonNull
-                            ) {
-
-                                discordSequence =
-                                    json.get("s").asInt
-                            }
-
-                            // =========================
-                            // OPCODE
-                            // =========================
-
-                            if (json.has("op")) {
-
-                                val op =
-                                    json.get("op").asInt
-
-                                // HELLO
-                                if (op == 10) {
-
-                                    val interval =
-                                        json.getAsJsonObject("d")
-                                            .get("heartbeat_interval")
-                                            .asLong
-
-                                    startHeartbeat(interval)
-
-                                    logger.info(
-                                        "Discord heartbeat started ($interval ms)"
-                                    )
-                                }
-
-                                // HEARTBEAT ACK
-                                if (op == 11) {
-
-                                    webSocket.request(1)
-
-                                    return null
-                                }
-                            }
-
-                            // =========================
-                            // EVENT TYPE
-                            // =========================
-
-                            if (
-                                json.has("t") &&
-                                !json.get("t").isJsonNull
-                            ) {
-
-                                val type =
-                                    json.get("t").asString
-
-                                logger.info(
-                                    "DISCORD EVENT: $type"
-                                )
-
+                            if (op == 10) { // HELLO
+                                val interval = json.getAsJsonObject("d").get("heartbeat_interval").asLong
+                                startHeartbeat(interval)
+                            } else if (op == 0) { // Dispatch (Events)
+                                val type = json.get("t").asString
                                 if (type == "MESSAGE_CREATE") {
-
-                                    parseAndInjectToChat(
-                                        payload,
-                                        channelId
-                                    )
+                                    parseAndInjectToChat(payload, channelId)
                                 }
                             }
-
                         } catch (e: Exception) {
-
-                            logger.warning(
-                                "Discord websocket error: ${e.message}"
-                            )
+                            logger.warning("Ошибка обработки JSON: ${e.message}")
                         }
 
                         webSocket.request(1)
-
                         return null
                     }
 
@@ -588,138 +558,56 @@ class MiDSChat : JavaPlugin(), Listener {
                 )
     }
 
-    private fun parseAndInjectToChat(
-        json: String,
-        targetChannelId: String
-    ) {
-
+    private fun parseAndInjectToChat(json: String, targetChannelId: String) {
         try {
+            val obj = JsonParser.parseString(json).asJsonObject
+            if (!obj.has("t") || obj.get("t").isJsonNull) return
+            if (obj.get("t").asString != "MESSAGE_CREATE") return
 
-            val obj =
-                JsonParser.parseString(json)
-                    .asJsonObject
+            val dataObj = obj.getAsJsonObject("d")
+            if (dataObj.get("channel_id").asString != targetChannelId) return
+            if (dataObj.has("webhook_id")) return
 
-            if (
-                !obj.has("t") ||
-                obj.get("t").isJsonNull
-            ) return
+            val author = dataObj.getAsJsonObject("author")
+            if (author.has("bot") && author.get("bot").asBoolean) return
 
-            val eventType =
-                obj.get("t").asString
+            // --- ЛОГИКА ОПРЕДЕЛЕНИЯ ИМЕНИ ---
+            val member = if (dataObj.has("member")) dataObj.getAsJsonObject("member") else null
 
-            if (eventType != "MESSAGE_CREATE") return
-
-            val dataObj =
-                obj.getAsJsonObject("d")
-
-            if (
-                !dataObj.has("channel_id")
-            ) return
-
-            val channelId =
-                dataObj.get("channel_id").asString
-
-            logger.info(
-                "DISCORD MESSAGE CHANNEL: $channelId"
-            )
-
-            if (channelId != targetChannelId) {
-                return
+            val displayName = when {
+                member != null && member.has("nick") && !member.get("nick").isJsonNull -> member.get("nick").asString
+                author.has("global_name") && !author.get("global_name").isJsonNull -> author.get("global_name").asString
+                else -> author.get("username").asString
             }
 
-            if (dataObj.has("webhook_id")) {
-                return
-            }
+            val content = dataObj.get("content").asString
+            if (content.isBlank()) return
 
-            val author =
-                dataObj.getAsJsonObject("author")
-
-            if (
-                author.has("bot") &&
-                author.get("bot").asBoolean
-            ) {
-                return
-            }
-
-            val username =
-                author.get("username").asString
-
-            if (
-                !dataObj.has("content") ||
-                dataObj.get("content").isJsonNull
-            ) return
-
-            val content =
-                dataObj.get("content").asString
-
-            if (content.isBlank()) {
-                return
-            }
-
-            // =========================
-            // PREFIX
-            // =========================
-
-            val discordPrefix =
-                data["discordPrefix"]
-                    ?: "§9[Discord]"
-
-            // =========================
-            // ROLE PREFIX
-            // =========================
-
-            var rolePrefix = ""
-
-            if (
-                data["showDiscordRoles"] == "true"
-            ) {
-
-                if (dataObj.has("member")) {
-
-                    val member =
-                        dataObj.getAsJsonObject("member")
-
-                    if (member.has("roles")) {
-
-                        val roles =
-                            member.getAsJsonArray("roles")
-
-                        if (roles.size() > 0) {
-
-                            rolePrefix =
-                                "§d[DISCORD] "
-                        }
+            // --- ЛОГИКА ОПРЕДЕЛЕНИЯ РОЛИ ---
+            var roleName = ""
+            if (data["showDiscordRoles"] == "true" && member != null && member.has("roles")) {
+                val roles = member.getAsJsonArray("roles")
+                if (roles.size() > 0) {
+                    // Берем ID первой роли
+                    val firstRoleId = roles.get(0).asString
+                    // Ищем название в кэше, если нет - пишем "Участник"
+                    val foundRole = roleCache[firstRoleId]
+                    if (foundRole != null && foundRole != "@everyone") {
+                        roleName = "§d[$foundRole] "
                     }
                 }
             }
 
-            val finalMessage =
-                "$discordPrefix " +
-                        rolePrefix +
-                        "§f$username§8: §7$content"
+            val discordPrefix = data["discordPrefix"] ?: "§9[Discord]"
+            val finalMessage = "$discordPrefix $roleName§f$displayName§8: §7$content"
 
-            logger.info(
-                "DISCORD -> MC: $finalMessage"
-            )
-
-            Bukkit.getScheduler().runTask(
-                this,
-                Runnable {
-
-                    Bukkit.broadcastMessage(
-                        finalMessage
-                    )
-
-                    Bukkit.getConsoleSender()
-                        .sendMessage(finalMessage)
-                }
-            )
+            Bukkit.getScheduler().runTask(this, Runnable {
+                Bukkit.broadcastMessage(finalMessage)
+                Bukkit.getConsoleSender().sendMessage(finalMessage)
+            })
 
         } catch (e: Exception) {
-
-            logger.warning(
-                "Discord parse error: ${e.message}"
-            )
+            logger.warning("Ошибка парсинга Discord: ${e.message}")
         }
     }
 }
