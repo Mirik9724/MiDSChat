@@ -1,0 +1,8 @@
+checkUpdates: "true"
+botToken: "MTAx..."
+webhookUrl: "https://discord.com..."
+channelId: "123456789..."
+skinUrl: "https://crafatar.com"
+localChatPRef: ""
+showDiscordRoles: true
+discordPrefix: "§9[Discord]"

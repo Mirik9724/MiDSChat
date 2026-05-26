@@ -1,0 +1,8 @@
+name: MiDSChat
+version: '0.1'
+main: net.Mirik9724.MiDSChat.MiDSChat
+api-version: '1.20'
+authors: [ Mirik9724 ]
+description: s
+website: s
+depend: [MirikAPI]
