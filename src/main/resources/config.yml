@@ -2,7 +2,9 @@ checkUpdates: "true"
 botToken: "MTAx..."
 webhookUrl: "https://discord.com..."
 channelId: "123456789..."
-skinUrl: "https://crafatar.com"
+skinFormat: "https://mc-heads.net/avatar/%texture%/64.png"
 localChatPRef: ""
 showDiscordRoles: true
 discordPrefix: "§9[Discord]"
+# Удалять сообщения в Discord старше указанного количества часов при запуске плагина (0 = отключено)
+purge-history-hours: 72
