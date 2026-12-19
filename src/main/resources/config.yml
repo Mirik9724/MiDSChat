@@ -1,10 +1,65 @@
+# MiDSChat - Discord-мост для Minecraft
+#
+# ВНИМАНИЕ - комментарии в этом файле не должны содержать двоеточие.
+# MiRSAPI использует первую строку блока с двоеточием как регулярное выражение
+# при обновлении конфига, и двоеточие в комментарии ломает его парсер.
+
+# Проверять обновления при запуске
 checkUpdates: "true"
-botToken: "MTAx..."
-webhookUrl: "https://discord.com..."
-channelId: "123456789..."
+
+# Токен бота Discord
+botToken: ""
+
+# ID текстового канала Discord
+channelId: ""
+
+# Webhook для сообщений из Minecraft в Discord
+webhookUrl: ""
+
+# Формат аватарки игрока
+# Подстановки - %texture%, %texture_id%, %player%, %uuid%
 skinFormat: "https://mc-heads.net/avatar/%texture%/64.png"
-localChatPRef: ""
+
+# Показывать роль автора сообщения из Discord
 showDiscordRoles: true
+
+# Префикс сообщений из Discord в чате
 discordPrefix: "§9[Discord]"
-# Удалять сообщения в Discord старше указанного количества часов при запуске плагина (0 = отключено)
+
+# Удалять сообщения в Discord старше указанного количества часов при запуске плагина
+# Значение 0 отключает очистку
 purge-history-hours: 72
+
+# Таймаут одного запроса к Discord API при очистке истории в секундах
+purge-timeout-seconds: 10
+
+# Максимальная длительность одной очистки истории в секундах
+purge-max-seconds: 60
+
+# Минимальный интервал между отправками в webhook в миллисекундах
+# Discord допускает примерно 5 запросов за 5 секунд
+webhook-interval-ms: 1000
+
+# Максимальный размер очереди исходящих сообщений
+webhook-queue-size: 1000
+
+# Как долго кэшировать аватарку игрока в миллисекундах
+avatar-ttl-ms: 600000
+
+# Сколько раз пробовать переподключиться к Discord Gateway
+reconnect-max-attempts: 10
+
+# Какие события отправлять в Discord
+events:
+  chat: true
+  join: true
+  quit: true
+  death: true
+  advancement: true
+
+# Шаблоны сообщений - подстановки %player% и %advancement%
+messages:
+  join: "**%player%** зашел на сервер"
+  first-join: "**%player%** впервые зашел на сервер!"
+  quit: "**%player%** покинул сервер"
+  advancement: "**%player%** выполнил: `%advancement%`"
