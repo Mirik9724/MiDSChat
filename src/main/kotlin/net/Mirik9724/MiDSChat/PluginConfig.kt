@@ -38,6 +38,19 @@ class PluginConfig(raw: Map<String, String>) {
     /** Сколько раз пробовать переподключиться к Discord Gateway. */
     val reconnectMaxAttempts: Int = int("reconnect-max-attempts", 10).coerceAtLeast(1)
 
+    /**
+     * Удалять ли при очистке сообщения ботов и вебхуков.
+     *
+     * Discord не даёт массово удалить сообщения старше двух недель - такие идут по одному.
+     */
+    val purgeIncludeBotMessages: Boolean = bool("purge-include-bot-messages", true)
+
+    /** Сколько ID отправлять одним запросом bulk-delete (Discord: от 2 до 100). */
+    val purgeBatchSize: Int = int("purge-batch-size", 100).coerceIn(2, 100)
+
+    /** Как часто повторять очистку в минутах (0 - только при старте сервера). */
+    val purgeIntervalMinutes: Int = int("purge-interval-minutes", 0).coerceIn(0, 1440)
+
     val events = Events(
         chat = bool("events.chat", true),
         join = bool("events.join", true),
@@ -61,6 +74,25 @@ class PluginConfig(raw: Map<String, String>) {
             null
         } else {
             webhookUrl.substring(index + marker.length).substringBefore('/').takeIf { it.isNotEmpty() }
+        }
+    }
+
+    /**
+     * Токен собственного webhook-а.
+     *
+     * Нужен, чтобы удалять сообщения, отправленные нашим же вебхуком -
+     * такие сообщения Discord не отдаёт на массовое удаление по ID канала.
+     */
+    val webhookToken: String? = run {
+        val marker = "/api/webhooks/"
+        val index = webhookUrl.indexOf(marker)
+        if (index < 0) {
+            null
+        } else {
+            val rest = webhookUrl.substring(index + marker.length)
+            val idPart = rest.substringBefore('/')
+            val tokenPart = rest.substringAfter('/', "")
+            if (idPart.isEmpty() || tokenPart.isEmpty()) null else tokenPart
         }
     }
 

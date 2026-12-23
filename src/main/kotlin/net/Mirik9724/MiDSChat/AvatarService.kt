@@ -5,31 +5,23 @@ import net.skinsrestorer.api.SkinsRestorerProvider
 import org.bukkit.entity.Player
 import org.bukkit.plugin.Plugin
 import java.util.UUID
+import java.util.concurrent.CompletableFuture
 import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.Executors
 
-/**
- * Аватарки игроков.
- *
- * SkinsRestorer ходит к Mojang по сети, поэтому раньше каждый вход/выход/смерть/сообщение
- * в чате дёргал сеть НА ОСНОВНОМ ПОТОКЕ. Здесь резолв уходит в отдельный поток,
- * а на основном потоке отдаётся кэш (или дефолтная картинка, если резолв ещё не завершён).
- */
 class AvatarService(
     private val plugin: Plugin,
     private val config: PluginConfig
 ) {
 
-    private data class Entry(val url: String, val loadedAt: Long)
-
-    private val cache = ConcurrentHashMap<UUID, Entry>()
+    private val cache = ConcurrentHashMap<UUID, CachedAvatar>()
     private val inFlight = ConcurrentHashMap.newKeySet<UUID>()
+    private val pending = ConcurrentHashMap<UUID, CompletableFuture<String>>()
 
     private val resolver = Executors.newSingleThreadExecutor { runnable ->
         Thread(runnable, "MiDSChat-Avatars").apply { isDaemon = true }
     }
 
-    /** Вызывается на основном потоке — только чтение кэша, без сети. */
     fun avatarUrl(player: Player): String {
         val uuid = player.uniqueId
         val now = System.currentTimeMillis()
@@ -43,12 +35,46 @@ class AvatarService(
         return cached?.url ?: buildUrl("MHF_Steve", player.name, uuid)
     }
 
+    fun avatarUrlAsync(player: Player): CompletableFuture<String> {
+        val uuid = player.uniqueId
+        val name = player.name
+        val now = System.currentTimeMillis()
+
+        val cached = cache[uuid]
+        if (cached != null && now - cached.loadedAt < config.avatarTtlMs) {
+            return CompletableFuture.completedFuture(cached.url)
+        }
+
+        return pending.computeIfAbsent(uuid) { key ->
+            val future = CompletableFuture<String>()
+
+            resolver.execute {
+                try {
+                    val url = resolve(uuid, name)
+                    cache[key] = CachedAvatar(url, System.currentTimeMillis())
+                    future.complete(url)
+                } catch (t: Throwable) {
+                    plugin.logger.warning("Не удалось получить аватар $name: ${t.message}")
+                    future.complete(buildUrl("MHF_Steve", name, key))
+                } finally {
+                    pending.remove(key)
+                }
+            }
+
+            future
+        }
+    }
+
+    fun invalidate(uuid: UUID) {
+        cache.remove(uuid)
+    }
+
     private fun requestResolve(uuid: UUID, name: String) {
         if (!inFlight.add(uuid)) return
 
         resolver.execute {
             try {
-                cache[uuid] = Entry(resolve(uuid, name), System.currentTimeMillis())
+                cache[uuid] = CachedAvatar(resolve(uuid, name), System.currentTimeMillis())
             } catch (t: Throwable) {
                 plugin.logger.warning("Не удалось получить аватар $name: ${t.message}")
             } finally {
@@ -70,7 +96,6 @@ class AvatarService(
                     }
                 }
             } catch (_: Throwable) {
-                // SkinsRestorer не установлен / API изменился — остаётся дефолтная аватарка
             }
         }
 
@@ -84,3 +109,5 @@ class AvatarService(
             .replace("%player%", name)
             .replace("%uuid%", uuid?.toString() ?: "")
 }
+
+data class CachedAvatar(val url: String, val loadedAt: Long)

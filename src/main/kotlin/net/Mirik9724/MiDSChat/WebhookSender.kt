@@ -1,24 +1,24 @@
 package net.Mirik9724.MiDSChat
 
 import com.google.gson.JsonParser
+import okhttp3.MediaType.Companion.toMediaType
+import okhttp3.OkHttpClient
+import okhttp3.Request
+import okhttp3.RequestBody.Companion.toRequestBody
 import org.bukkit.plugin.Plugin
-import java.net.http.HttpResponse
+import java.time.Duration
 import java.util.concurrent.LinkedBlockingQueue
 import java.util.concurrent.TimeUnit
 
-/**
- * Исходящие webhook-сообщения.
- *
- * Раньше на каждое сообщение создавалась отдельная async-задача Bukkit-пула:
- * при активном чате пул забивался, а Discord отвечал 429 и сообщения терялись.
- *
- * Теперь: один поток-воркер + очередь + интервал между отправками + повтор по retry_after.
- */
 class WebhookSender(
     private val plugin: Plugin,
-    private val config: PluginConfig,
-    private val http: DiscordHttp
+    private val config: PluginConfig
 ) {
+    private val client = OkHttpClient.Builder()
+        .connectTimeout(20, TimeUnit.SECONDS)
+        .readTimeout(30, TimeUnit.SECONDS)
+        .writeTimeout(30, TimeUnit.SECONDS)
+        .build()
 
     private val queue = LinkedBlockingQueue<String>(config.webhookQueueSize)
     private val worker = Thread({ workerLoop() }, "MiDSChat-Webhook").apply { isDaemon = true }
@@ -30,7 +30,6 @@ class WebhookSender(
         worker.start()
     }
 
-    /** Кладёт сообщение в очередь. Основной поток при этом ничего не ждёт. */
     fun enqueue(payload: String) {
         if (!running) return
         if (!queue.offer(payload)) {
@@ -40,7 +39,6 @@ class WebhookSender(
         }
     }
 
-    /** Финальное сообщение: очередь очищается, чтобы «сервер остановлен» ушло сразу. */
     fun enqueueFinal(payload: String) {
         if (!running) return
         queue.clear()
@@ -70,23 +68,37 @@ class WebhookSender(
     }
 
     private fun deliver(payload: String) {
+        val url = config.webhookUrl
+        if (url.isEmpty()) return
+
+        val mediaType = "application/json; charset=utf-8".toMediaType()
         var attempt = 0
+
         while (attempt < 4) {
+            val body = payload.toRequestBody(mediaType)
+            val request = Request.Builder()
+                .url(url)
+                .header("User-Agent", "MiDSChat (discord-bridge)")
+                .post(body)
+                .build()
+
             try {
-                val response = http.post(config.webhookUrl, payload)
-                val code = response.statusCode()
-                if (code == 200 || code == 204) return
+                client.newCall(request).execute().use { response ->
+                    val code = response.code
+                    if (code == 200 || code == 204) return
 
-                if (code == 429) {
-                    val wait = retryAfterMs(response)
-                    plugin.logger.warning("Webhook: лимит запросов, повтор через ${wait} мс")
-                    Thread.sleep(wait)
-                    attempt++
-                    continue
+                    if (code == 429) {
+                        val retryAfter = response.header("Retry-After")?.toDoubleOrNull()?.times(1000)?.toLong()
+                        val wait = (retryAfter ?: parseRetryFromBody(response.body?.string()) ?: 2000L).coerceIn(500L, 30_000L)
+                        plugin.logger.warning("Webhook: лимит запросов (429), повтор через ${wait} мс")
+                        Thread.sleep(wait)
+                        attempt++
+                        continue
+                    }
+
+                    plugin.logger.warning("Webhook вернул HTTP $code")
+                    return
                 }
-
-                plugin.logger.warning("Webhook вернул HTTP $code")
-                return
             } catch (e: Exception) {
                 plugin.logger.warning("Ошибка отправки вебхука: ${e.message}")
                 return
@@ -95,19 +107,13 @@ class WebhookSender(
         plugin.logger.warning("Webhook: сообщение не доставлено после нескольких попыток")
     }
 
-    private fun retryAfterMs(response: HttpResponse<String>): Long {
-        val header = response.headers().firstValue("Retry-After").orElse(null)
-        val fromHeader = header?.toDoubleOrNull()?.times(1000)?.toLong()
-        if (fromHeader != null) return fromHeader.coerceIn(500L, 30_000L)
-
-        val fromBody = runCatching {
-            JsonParser.parseString(response.body()).asJsonObject.get("retry_after").asDouble * 1000
+    private fun parseRetryFromBody(bodyStr: String?): Long? {
+        if (bodyStr.isNullOrEmpty()) return null
+        return runCatching {
+            JsonParser.parseString(bodyStr).asJsonObject.get("retry_after").asDouble * 1000
         }.getOrNull()?.toLong()
-
-        return (fromBody ?: 2000L).coerceIn(500L, 30_000L)
     }
 
-    /** ${flush=true} — дождаться отправки накопленного (в т.ч. финального сообщения). */
     fun shutdown(flush: Boolean) {
         if (flush) {
             val deadline = System.currentTimeMillis() + 3000L

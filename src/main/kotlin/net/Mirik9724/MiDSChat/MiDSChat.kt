@@ -17,30 +17,23 @@ import org.bukkit.event.player.PlayerAdvancementDoneEvent
 import org.bukkit.event.player.PlayerJoinEvent
 import org.bukkit.event.player.PlayerQuitEvent
 import org.bukkit.plugin.java.JavaPlugin
-import org.bukkit.scheduler.BukkitTask
 import java.io.File
 
 const val conf = "config.yml"
 
 /**
- * MiDSChat — мост Minecraft <-> Discord.
- *
- * Основной поток только читает события и складывает строки в очередь webhook.
- * Вся сеть (Discord REST, Gateway, аватарки, проверка обновлений) — вне основного потока.
+ * MiDSChat — мост Minecraft <-> Discord на базе JDA и OkHttp.
  */
 class MiDSChat : JavaPlugin(), Listener, DiscordMessageListener {
 
     private val gson = Gson()
 
     private lateinit var config: PluginConfig
-    private lateinit var http: DiscordHttp
     private lateinit var webhooks: WebhookSender
     private lateinit var avatars: AvatarService
-    private lateinit var rest: DiscordRest
-    private lateinit var gateway: DiscordGateway
+    private lateinit var discord: DiscordService
 
-    private var roleRefreshTask: BukkitTask? = null
-    private var vanishErrorLogged = false
+    private lateinit var superVanish: SuperVanishBridge
 
     override fun onEnable() {
         tryCreatePath(File("plugins/MiDSChat"))
@@ -63,34 +56,35 @@ class MiDSChat : JavaPlugin(), Listener, DiscordMessageListener {
             .getOrElse { emptyMap() }
         config = PluginConfig(raw)
 
-        http = DiscordHttp("MiDSChat/${description.version} (discord-bridge)")
-        webhooks = WebhookSender(this, config, http)
+        webhooks = WebhookSender(this, config)
         avatars = AvatarService(this, config)
-        rest = DiscordRest(this, config, http)
-        gateway = DiscordGateway(this, config, http, rest, this)
+        discord = DiscordService(this, config, this)
+        superVanish = SuperVanishBridge(this)
 
         server.pluginManager.registerEvents(this, this)
         registerChatExBridge()
+        superVanish.registerVisibilityListeners(
+            onHide = { player -> if (config.events.quit) sendQuitNotification(player) },
+            onShow = { player -> if (config.events.join) sendJoinNotification(player, checkVanishAfterResolve = false) }
+        )
 
-        startDiscordGateway()
+        discord.start()
         startBackgroundServices()
 
         webhooks.enqueue(buildWebhookJson(content = "🟢 Сервер запущен"))
 
         logger.info(
             "Плагин включён. ChatEx: ${isPluginEnabled("ChatEx")}, " +
-                "SuperVanish: ${isPluginEnabled("SuperVanish")}, " +
+                "SuperVanish: ${superVanish.isActive()}, " +
                 "SkinsRestorer: ${isPluginEnabled("SkinsRestorer")}"
         )
+        logger.info(superVanish.describe())
     }
 
     override fun onDisable() {
-        if (::gateway.isInitialized) {
-            gateway.stop()
+        if (::discord.isInitialized) {
+            discord.stop()
         }
-
-        roleRefreshTask?.cancel()
-        roleRefreshTask = null
 
         if (::webhooks.isInitialized) {
             webhooks.enqueueFinal(buildWebhookJson(content = "🔴 Сервер остановлен"))
@@ -100,7 +94,6 @@ class MiDSChat : JavaPlugin(), Listener, DiscordMessageListener {
         logger.info("Плагин выключен")
     }
 
-    /** BOM в начале файла ломает поиск ключей в MiRSAPI - убираем его. */
     private fun stripBom(file: File) {
         if (!file.exists()) return
         try {
@@ -118,49 +111,28 @@ class MiDSChat : JavaPlugin(), Listener, DiscordMessageListener {
         }
     }
 
-    private fun startDiscordGateway() {
-        if (config.botToken.isEmpty() || config.channelId.isEmpty()) {
-            logger.warning("botToken/channelId не заданы — Discord Gateway отключён")
-            return
-        }
-
-        if (config.looksLikePlaceholder(config.botToken) || config.looksLikePlaceholder(config.channelId)) {
-            logger.warning("botToken/channelId похожи на шаблон — Discord Gateway отключён")
-            return
-        }
-
-        gateway.start()
-    }
-
-    /** Всё, что ходит в сеть, — только из async-потоков. */
     private fun startBackgroundServices() {
         if (config.checkUpdates) {
             server.scheduler.runTaskAsynchronously(this, Runnable {
-                runCatching { isAvailableNewVersion("https://githubusercontent.com", description.version) }
+                runCatching { isAvailableNewVersion("https://raw.githubusercontent.com", description.version) }
                     .onSuccess { available -> if (available) logger.info("Доступна новая версия") }
-                    .onFailure { error -> logger.warning("Проверка обновлений не удалась: ${error.message}") }
+                    .onFailure { error ->
+                        if (error is java.net.UnknownHostException || error.message?.contains("UnknownHostException") == true) {
+                            logger.info("Проверка обновлений пропущена (нет подключения к интернету)")
+                        } else {
+                            logger.warning("Проверка обновлений не удалась: ${error.message}")
+                        }
+                    }
             })
         }
 
-        server.scheduler.runTaskLaterAsynchronously(this, Runnable {
-            rest.fetchRoleNames()
-        }, 100L)
-
-        roleRefreshTask = server.scheduler.runTaskTimerAsynchronously(
-            this,
-            Runnable { rest.fetchRoleNames() },
-            20L * 60L * 30L,
-            20L * 60L * 30L
-        )
-
         if (config.purgeHistoryHours > 0) {
             server.scheduler.runTaskLaterAsynchronously(this, Runnable {
-                rest.purgeOldMessages(config.purgeHistoryHours)
+                discord.purgeOldMessages(config.purgeHistoryHours)
             }, 200L)
         }
     }
 
-    /** ChatEx подключается только если он реально установлен — иначе класс с его API не грузится. */
     private fun registerChatExBridge() {
         if (!isPluginEnabled("ChatEx")) {
             logger.info("ChatEx не найден — трансляция глобального чата отключена")
@@ -179,32 +151,7 @@ class MiDSChat : JavaPlugin(), Listener, DiscordMessageListener {
     private fun isPluginEnabled(name: String): Boolean =
         server.pluginManager.isPluginEnabled(name)
 
-    // ======================================================
-    // VANISH
-    // ======================================================
-
-    /**
-     * SuperVanish API вызывается только если SuperVanish реально установлен:
-     * раньше при одном PremiumVanish падал NoClassDefFoundError на каждом событии.
-     */
-    internal fun isVanished(player: Player): Boolean {
-        if (isPluginEnabled("SuperVanish")) {
-            try {
-                return de.myzelyam.api.vanish.VanishAPI.isInvisible(player)
-            } catch (t: Throwable) {
-                if (!vanishErrorLogged) {
-                    logger.warning("SuperVanish API error: ${t.javaClass.simpleName} - ${t.message}")
-                    vanishErrorLogged = true
-                }
-            }
-        }
-
-        return player.getMetadata("vanished").any { it.asBoolean() }
-    }
-
-    // ======================================================
-    // MINECRAFT -> DISCORD
-    // ======================================================
+    internal fun isVanished(player: Player): Boolean = superVanish.isVanished(player)
 
     internal fun handleChat(player: Player, message: String) {
         if (!config.events.chat) return
@@ -227,16 +174,7 @@ class MiDSChat : JavaPlugin(), Listener, DiscordMessageListener {
         val player = event.player
         if (isVanished(player)) return
 
-        val firstJoin = !player.hasPlayedBefore()
-        val template = if (firstJoin) config.messages.firstJoin else config.messages.join
-        val description = template.replace("%player%", player.name)
-
-        sendEmbedNotification(
-            if (firstJoin) "✨ Добро пожаловать!" else "Вход на сервер",
-            description,
-            if (firstJoin) 15844367 else 3066993,
-            avatars.avatarUrl(player)
-        )
+        sendJoinNotification(player, checkVanishAfterResolve = true)
     }
 
     @EventHandler(priority = EventPriority.MONITOR)
@@ -246,6 +184,29 @@ class MiDSChat : JavaPlugin(), Listener, DiscordMessageListener {
         val player = event.player
         if (isVanished(player)) return
 
+        sendQuitNotification(player)
+    }
+
+    private fun sendJoinNotification(player: Player, checkVanishAfterResolve: Boolean) {
+        val firstJoin = !player.hasPlayedBefore()
+        val template = if (firstJoin) config.messages.firstJoin else config.messages.join
+        val description = template.replace("%player%", player.name)
+        val title = if (firstJoin) "✨ Добро пожаловать!" else "Вход на сервер"
+        val color = if (firstJoin) 15844367 else 3066993
+
+        avatars.invalidate(player.uniqueId)
+
+        avatars.avatarUrlAsync(player).thenAccept { avatarUrl ->
+            if (!isEnabled) return@thenAccept
+            server.scheduler.runTask(this, Runnable {
+                if (!player.isOnline) return@Runnable
+                if (checkVanishAfterResolve && isVanished(player)) return@Runnable
+                sendEmbedNotification(title, description, color, avatarUrl)
+            })
+        }
+    }
+
+    private fun sendQuitNotification(player: Player) {
         val description = config.messages.quit.replace("%player%", player.name)
 
         sendEmbedNotification(
@@ -294,10 +255,6 @@ class MiDSChat : JavaPlugin(), Listener, DiscordMessageListener {
         )
     }
 
-    // ======================================================
-    // DISCORD -> MINECRAFT
-    // ======================================================
-
     override fun onDiscordMessage(displayName: String, content: String, roleName: String) {
         val prefix = config.discordPrefix
         val message = "$prefix $roleName§f${sanitize(displayName)}§8: §7${sanitize(content)}"
@@ -312,12 +269,7 @@ class MiDSChat : JavaPlugin(), Listener, DiscordMessageListener {
         })
     }
 
-    /** Legacy-коды Minecraft из Discord-текста убираем, чтобы не ломать форматирование. */
     private fun sanitize(text: String): String = text.replace("§", "")
-
-    // ======================================================
-    // WEBHOOK
-    // ======================================================
 
     private fun buildWebhookJson(
         content: String? = null,
