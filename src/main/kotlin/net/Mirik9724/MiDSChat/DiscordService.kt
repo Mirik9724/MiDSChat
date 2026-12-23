@@ -12,8 +12,12 @@ import org.bukkit.plugin.Plugin
 import java.time.Duration
 import java.time.OffsetDateTime
 import java.util.concurrent.CompletableFuture
+import java.util.concurrent.Executors
+import java.util.concurrent.ScheduledExecutorService
+import java.util.concurrent.ScheduledFuture
 import java.util.concurrent.TimeUnit
 import java.util.logging.Level
+import java.util.logging.Logger
 
 interface DiscordMessageListener {
     fun onDiscordMessage(displayName: String, content: String, roleName: String)
@@ -25,6 +29,8 @@ class DiscordService(
     private val listener: DiscordMessageListener
 ) {
     private var jda: JDA? = null
+    private val purgeExecutor: ScheduledExecutorService = Executors.newSingleThreadScheduledExecutor()
+    private var purgeTaskFuture: ScheduledFuture<*>? = null
 
     fun start() {
         if (config.botToken.isEmpty() || config.channelId.isEmpty()) {
@@ -37,10 +43,16 @@ class DiscordService(
         }
 
         try {
+            // Подавление спама RestRateLimiter через java.util.logging
+            try {
+                val jdaRateLimiterLogger = Logger.getLogger("net.dv8tion.jda.api.requests.RestRateLimiter")
+                jdaRateLimiterLogger.level = Level.SEVERE
+            } catch (_: Exception) {}
+
             val httpClient = OkHttpClient.Builder()
-                .connectTimeout(20, TimeUnit.SECONDS)
-                .readTimeout(30, TimeUnit.SECONDS)
-                .writeTimeout(30, TimeUnit.SECONDS)
+                .connectTimeout(30, TimeUnit.SECONDS)
+                .readTimeout(45, TimeUnit.SECONDS)
+                .writeTimeout(45, TimeUnit.SECONDS)
                 .build()
 
             jda = JDABuilder.createDefault(config.botToken)
@@ -61,6 +73,11 @@ class DiscordService(
     }
 
     fun stop() {
+        try {
+            purgeTaskFuture?.cancel(true)
+            purgeExecutor.shutdownNow()
+        } catch (_: Exception) {
+        }
         try {
             jda?.shutdown()
             jda?.awaitShutdown(Duration.ofSeconds(3))
@@ -89,9 +106,13 @@ class DiscordService(
                 val history = channel.iterableHistory
                 val bulkQueue = ArrayList<Message>()
                 val singleQueue = ArrayList<Message>()
+                var scanned = 0
 
                 for (message in history) {
                     if (!plugin.isEnabled) break
+                    scanned++
+                    if (scanned > 200) break // Ограничение глубины сканирования до 200 последних сообщений
+
                     val time = message.timeCreated.toInstant().toEpochMilli()
                     if (time >= cutoff) continue
 
@@ -112,68 +133,51 @@ class DiscordService(
                             } catch (e: Exception) {
                                 plugin.logger.warning("Ошибка bulk-delete при очистке истории: ${e.message}")
                                 for (msg in bulkQueue) {
-                                    runCatching {
-                                        msg.delete().complete()
-                                        deletedCount++
-                                        Thread.sleep(250)
-                                    }
+                                    singleQueue.add(msg)
                                 }
                                 bulkQueue.clear()
                             }
                         }
                     } else {
-                        // Старше 14 дней -> поштучно
+                        // Старше 14 дней -> в очередь поштучного удаления
                         singleQueue.add(message)
-                        if (singleQueue.size >= 10) {
-                            for (msg in singleQueue) {
-                                runCatching {
-                                    msg.delete().complete()
-                                    deletedCount++
-                                    Thread.sleep(300)
-                                }
-                            }
-                            singleQueue.clear()
-                        }
                     }
-
-                    if (deletedCount >= 2000) break
                 }
 
                 // Сброс остатков bulk-очереди
                 if (bulkQueue.isNotEmpty()) {
                     try {
-                        if (bulkQueue.size == 1) {
-                            bulkQueue[0].delete().complete()
-                            deletedCount++
-                        } else {
-                            channel.purgeMessages(bulkQueue)
-                            deletedCount += bulkQueue.size
-                        }
+                        channel.purgeMessages(bulkQueue)
+                        deletedCount += bulkQueue.size
                     } catch (e: Exception) {
                         for (msg in bulkQueue) {
-                            runCatching {
-                                msg.delete().complete()
-                                deletedCount++
-                                Thread.sleep(250)
-                            }
+                            singleQueue.add(msg)
                         }
                     }
                     bulkQueue.clear()
                 }
 
-                // Сброс остатков single-очереди
+                // Обработка single-очереди (> 14 дней) последовательно и с троттлингом (1.2 сек)
                 if (singleQueue.isNotEmpty()) {
-                    for (msg in singleQueue) {
-                        runCatching {
-                            msg.delete().complete()
-                            deletedCount++
-                            Thread.sleep(300)
+                    purgeTaskFuture = purgeExecutor.schedule(Runnable {
+                        var singleDeleted = 0
+                        for (msg in singleQueue) {
+                            if (!plugin.isEnabled) break
+                            try {
+                                msg.delete().complete()
+                                deletedCount++
+                                singleDeleted++
+                                Thread.sleep(1200) // 1.2 сек задержка во избежание 429 / timeout
+                            } catch (e: Exception) {
+                                plugin.logger.warning("Не удалось удалить старое сообщение (${msg.id}): ${e.message}")
+                                try { Thread.sleep(2000) } catch (_: InterruptedException) { break }
+                            }
                         }
-                    }
-                    singleQueue.clear()
+                        plugin.logger.info("Очистка истории Discord завершена: удалено сообщений: $deletedCount (включая $singleDeleted старше 14 дней) старше $hours ч.")
+                    }, 0, TimeUnit.MILLISECONDS)
+                } else {
+                    plugin.logger.info("Очистка истории Discord завершена: удалено сообщений: $deletedCount старше $hours ч.")
                 }
-
-                plugin.logger.info("Очистка истории Discord завершена: удалено сообщений: $deletedCount старше $hours ч.")
             } catch (e: Exception) {
                 plugin.logger.warning("Ошибка при очистке истории Discord через JDA: ${e.message}")
             }
